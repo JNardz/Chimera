@@ -1,0 +1,1389 @@
+local UIService = {}
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+
+local Remotes = game.ReplicatedStorage:WaitForChild("Remotes")
+
+local CharCustomizeUpdateDelay = 0.1
+local LastCharCustomizeUpdate = 0
+local EndMoveItemAction = ""
+local TooltippableElements = {}
+local CanTooltip = false
+local AmbientParticles = nil
+local CraftingRecipeSelected = nil
+local CraftingTime = 1
+local TimeSinceLastCrafted = 0
+local RecipeButtonEvents = {}
+local InventorySlotEvents = {}
+local CurrentCraftingStation = "None"
+local CurrentStorageData = nil
+local CurrentStorageModel = nil
+local CurrentStorageUpdateEvent = nil
+local InDialogue = false
+local CurrentDialogueEvent = nil
+
+local function DisplayItemInViewport(player, itemId, viewport)
+	local ReferenceItem = game.ReplicatedStorage.Items:FindFirstChild(itemId)
+	local ViewportUsed = false
+	if ReferenceItem then
+		local ReferenceItemModule = require(ReferenceItem)
+
+		if ReferenceItemModule.ModelViewportCFrame then
+			local Existing = viewport:FindFirstChild(itemId)
+
+			if not Existing then
+				viewport:ClearAllChildren()
+				local Model = nil
+				if ReferenceItem:FindFirstChild("ViewportModel") then
+					Model = ReferenceItem.ViewportModel:Clone()
+				elseif ReferenceItem:FindFirstChild("Model") then
+					Model = ReferenceItem.Model:Clone()
+				elseif ReferenceItem:FindFirstChild("WorldModel") then
+					Model = ReferenceItem.WorldModel:Clone()
+				end
+				
+				if Model then
+					local Orientation, Size = Model:GetBoundingBox()
+					local ModelPivot = Model:GetPivot()
+					local PivotOffset = ModelPivot.Position-Orientation.Position
+					Model:PivotTo(CFrame.new(PivotOffset)*ReferenceItemModule.ModelViewportCFrame)
+					if Model.PrimaryPart then
+						Model.PrimaryPart.Anchored = true
+					end
+					Model.Name = itemId
+					Model.Parent = viewport
+					local NewCam = Instance.new("Camera")
+					NewCam.Parent = viewport
+					viewport.CurrentCamera = NewCam
+					Orientation, Size = Model:GetBoundingBox()
+					local RootPos = Vector3.new(Orientation.X+ReferenceItemModule.ModelViewportCFrame.Position.X,Orientation.Y+ReferenceItemModule.ModelViewportCFrame.Position.Y,-15)
+					NewCam.CFrame = CFrame.new(RootPos,Vector3.new(RootPos.X,RootPos.Y,0))
+					NewCam.FieldOfView = ReferenceItemModule.ViewportFOV
+					ViewportUsed = true
+				end
+			else
+				ViewportUsed = true
+			end
+		end
+	end
+	return ViewportUsed
+end
+
+local function DisplayCurrentCraftingRecipes(player, characterData, craftableItems)
+	local InGameGui = player.PlayerGui.InGameGui	
+	local BasicCraftingOverlay = InGameGui.Body.InventoryScreen.BasicCraftingOverlay
+	local SelectedRecipeUI = BasicCraftingOverlay.SelectedRecipe
+	
+	local function UpdateMaterialList(itemTable)
+		for k,v in pairs(SelectedRecipeUI.ItemsRequired:GetChildren()) do
+			if v:IsA("TextLabel") then
+				v.Text = ""
+			end
+		end
+		
+		local Iter = 0
+		if itemTable.Materials[1] then
+			for materialName, materialAmount in pairs(itemTable.Materials[1]) do
+				Iter += 1
+				local MaterialSlot = SelectedRecipeUI.ItemsRequired:FindFirstChild("ItemName"..Iter)
+				if MaterialSlot then
+					local ReferenceMaterialItem = game.ReplicatedStorage:WaitForChild("Items"):FindFirstChild(materialName)
+					if ReferenceMaterialItem then
+						local MaterialReferenceModule = require(ReferenceMaterialItem)
+						MaterialSlot.Text = MaterialReferenceModule.DisplayName.." (x"..materialAmount..")"
+					end
+				end
+			end
+		end
+	end
+	
+	for _, itemFrame in pairs(BasicCraftingOverlay.List:GetChildren()) do
+		if itemFrame:IsA("CanvasGroup") then
+			local StillExists = false
+			for _, itemTable in pairs(craftableItems) do
+				if itemFrame.Name == itemTable.Name then
+					StillExists = true
+					if CraftingRecipeSelected and CraftingRecipeSelected.Name == itemTable.Name then
+						if itemTable.Materials[1] ~= CraftingRecipeSelected.Materials[1] then
+							UpdateMaterialList(itemTable)
+						end
+					end
+				end
+			end
+			if not StillExists then
+				if CraftingRecipeSelected then
+					if CraftingRecipeSelected.Name == itemFrame.Name then
+						CraftingRecipeSelected = nil
+					end
+				end
+				if RecipeButtonEvents[itemFrame.Name] then
+					RecipeButtonEvents[itemFrame.Name]:Disconnect()
+					RecipeButtonEvents[itemFrame.Name] = nil
+				end
+				itemFrame:Destroy()		
+			end
+		end
+	end
+	
+	for itemName, itemTable in pairs(craftableItems) do
+		if itemTable.CraftingType == "Crafting" and itemTable.StationRequired == CurrentCraftingStation then
+			local ItemReference = game.ReplicatedStorage:WaitForChild("Items"):FindFirstChild(itemTable.Result.ItemId)
+			if not ItemReference then return end
+
+			local ItemReferenceModule = require(ItemReference)
+			local RecipeButton = BasicCraftingOverlay.List:FindFirstChild(itemTable.Result.ItemId)
+
+			if not RecipeButton then
+				RecipeButton = BasicCraftingOverlay.Recipe:Clone()
+				RecipeButton.LayoutOrder = itemTable.DisplayOrder
+
+				local ViewportUsed = DisplayItemInViewport(player, itemTable.Result.ItemId, RecipeButton.IconBackground.Viewport)
+				RecipeButton.ItemName.Text = ItemReferenceModule.DisplayName
+				if not ViewportUsed then
+					RecipeButton.IconBackground.ItemIcon.Image = ItemReferenceModule.Icon or ""
+				end
+
+				RecipeButton.Visible = true
+				RecipeButton.Name = itemTable.Result.ItemId
+				RecipeButton.Parent = BasicCraftingOverlay.List
+			else
+				if RecipeButtonEvents[itemName] then
+					RecipeButtonEvents[itemName]:Disconnect()
+					RecipeButtonEvents[itemName] = nil
+				end
+			end
+
+
+
+			RecipeButtonEvents[itemName] = RecipeButton.Button.MouseButton1Down:Connect(function()
+				CraftingRecipeSelected = itemTable
+
+				local NewIconBackground = RecipeButton.IconBackground:Clone()
+				NewIconBackground.Position = UDim2.new(0,4,0,0)
+				NewIconBackground.Size = UDim2.new(1,0,0.5,0)
+				NewIconBackground.AnchorPoint = Vector2.new(0,0)
+				if SelectedRecipeUI:FindFirstChild("IconBackground") then
+					SelectedRecipeUI.IconBackground:Destroy()
+				end
+				NewIconBackground.Parent = SelectedRecipeUI
+				SelectedRecipeUI.ItemName.Text = ItemReferenceModule.DisplayName
+
+				UpdateMaterialList(itemTable)
+			end)
+
+			if CraftingRecipeSelected then
+				if itemName == CraftingRecipeSelected.Result.ItemId then
+					UpdateMaterialList(itemTable)
+				end
+			end
+
+		end
+	end
+	
+	if not CraftingRecipeSelected then
+		if SelectedRecipeUI:FindFirstChild("IconBackground") then
+			SelectedRecipeUI.IconBackground:GetChildren()
+			for _,v in pairs(SelectedRecipeUI.IconBackground.Viewport:GetChildren()) do
+				if v:IsA("Model") or v:IsA("Camera") then
+					v:Destroy()
+				end
+			end
+		end
+		SelectedRecipeUI.ItemName.Text = ""
+		for _,v in pairs(SelectedRecipeUI.ItemsRequired:GetChildren()) do
+			if v:IsA("TextLabel") then
+				v.Text = ""
+			end
+		end
+	end
+	
+	local numberOfItems = (#BasicCraftingOverlay.List:GetChildren())-1
+	
+	BasicCraftingOverlay.List.CanvasSize = UDim2.new(0,0,0,numberOfItems*50)
+	
+end
+
+local function UpdateInventorySlot(player, invSource, slot, slotNum)
+	local ViewportUsed = false
+	local invSlot = invSource.Inv[slotNum]
+	slot.Button.BackgroundTransparency = 1
+	if invSlot.ItemId then
+		ViewportUsed = DisplayItemInViewport(player, invSlot.ItemId, slot.Viewport)
+	end
+	if ViewportUsed then
+		slot.ItemIcon.Image = ""
+		task.spawn(function()
+			task.wait()
+			slot.Viewport.Visible = true
+		end)
+	else
+		slot.ItemIcon.Image = invSlot.Icon or ""
+		slot.Viewport:ClearAllChildren()
+		slot.Viewport.Visible = false
+	end
+	slot.ItemName.Text = invSlot.DisplayName or ""
+	slot.ItemName.Visible = false
+	slot.ItemAmount.Text = invSlot.Stackable and invSlot.StackAmount or ""
+	task.spawn(function()
+		task.wait()
+		slot.ItemIcon.Visible = true
+	end)
+	task.spawn(function()
+		task.wait()
+		slot.ItemAmount.Visible = true
+	end)
+end
+
+local function DisplayCurrentStorage(player, character)
+	local InGameGui = player.PlayerGui.InGameGui
+	local InventoryScreen = InGameGui.Body.InventoryScreen
+	
+	if not CurrentStorageData then return end
+	if not CurrentStorageModel then return end
+	
+	for i=1,CurrentStorageData.InvSize do
+		local slot = InventoryScreen.StorageOverlay.InventoryGrid["Slot"..i]
+		UpdateInventorySlot(player, CurrentStorageData, slot, i)
+	end
+end
+
+local function SetSlotStartToMove(player, slot)
+	local InGameGui = player.PlayerGui.InGameGui
+	local InventoryScreen = InGameGui.Body.InventoryScreen
+	local StorageOverlay = InventoryScreen.StorageOverlay
+	local UpdateInventoryUIBindable = player.PlayerScripts.Bindables:WaitForChild("UpdateInventoryUI")
+
+	local slotNum = tonumber(string.sub(slot.Name,5))
+	local button = slot.Button
+	local moveItemEvent = nil
+	local endMoveItemEvent = nil
+	local buttonEvent = nil
+
+	buttonEvent = button.MouseButton1Down:Connect(function()
+		if slot.ItemAmount.Text == "" and slot.ItemIcon.Image == "" and #slot.Viewport:GetChildren() == 0 then
+			warn("No item found")
+			return
+		end
+
+		if not moveItemEvent then
+			local totalInventorySlots = {}
+			local totalStorageSlots = {}
+
+			local InventoryType = "PlayerInventory"
+			local invItem = nil
+
+			if slot:IsDescendantOf(StorageOverlay) then
+				invItem = CurrentStorageData.Inv[slotNum]
+				InventoryType = "StorageInventory"
+			else
+				local characterData = player.PlayerScripts.Bindables.GetCharacterData:Invoke()
+				invItem = characterData.Inv[slotNum]
+			end
+
+			local itemId = invItem.ItemId
+			local stackAmount = invItem.StackAmount
+
+			local ClosestTotalTable = nil
+			local ClosestSlotNum = nil
+			local Ending = false
+
+			local function MakeMovingSlot()
+				local MovingSlot = slot:Clone()
+				MovingSlot.Size = UDim2.new(0,slot.AbsoluteSize.X,0,slot.AbsoluteSize.Y)
+				MovingSlot.Visible = true
+				MovingSlot.Name = "MOVINGITEM"
+				MovingSlot.Position = UDim2.new(0,slot.AbsolutePosition.X - MovingSlot.AbsoluteSize.X/2,0,slot.AbsolutePosition.Y - MovingSlot.AbsoluteSize.Y/2)
+				MovingSlot.ZIndex = 1000
+				MovingSlot.Background.Visible = false
+				MovingSlot.Border.Visible = false
+				MovingSlot.Parent = InGameGui
+				slot.ItemIcon.Visible = false
+				slot.ItemAmount.Visible = false
+				slot.Viewport.Visible = false
+				return MovingSlot
+			end
+			local MovingSlot = MakeMovingSlot()
+
+			local function IsOutOfBoundsToDrop()
+				local MousePosition = UserInputService:GetMouseLocation()
+				MovingSlot.Position = UDim2.new(0,MousePosition.X - MovingSlot.AbsoluteSize.X/2, 0, MousePosition.Y - MovingSlot.AbsoluteSize.Y/2)
+				local DropItemBounds = InventoryScreen.DropItemBounds
+				if CurrentStorageData then
+					DropItemBounds = StorageOverlay.DropItemBounds
+				end
+
+				local MinX = DropItemBounds.AbsolutePosition.X
+				local MinY = DropItemBounds.AbsolutePosition.Y + 58
+				local MaxX = MinX + DropItemBounds.AbsoluteSize.X
+				local MaxY = MinY + DropItemBounds.AbsoluteSize.Y
+
+				if MousePosition.X < MinX or MousePosition.X > MaxX or MousePosition.Y < MinY or MousePosition.Y > MaxY then
+					InventoryScreen.DropItemEffect.BackgroundTransparency = 0.8
+					return true
+				else
+					InventoryScreen.DropItemEffect.BackgroundTransparency = 1
+					return false
+				end
+			end
+
+			local function SetTotalInventorySlots()
+				local InvGrid = InventoryScreen.InventoryGrid:GetChildren()
+				for i=1, #InvGrid do
+					local slot = InvGrid[i]
+					local SlotName: string = slot.Name
+					if SlotName then
+						if slot:IsA("Frame") then
+							local slotNum = tonumber(string.sub(SlotName,5))
+							if slotNum then
+								totalInventorySlots[string.sub(slot.Name,5)] = slot
+							end
+						end
+					end
+				end
+			end
+			SetTotalInventorySlots()
+			
+			local function SetTotalStorageSlots()
+				if CurrentStorageData then
+					local InvGrid = StorageOverlay.InventoryGrid:GetChildren()
+					for i=1, #InvGrid do
+						local slot = InvGrid[i]
+						local SlotName: string = slot.Name
+						if SlotName then
+							if slot:IsA("Frame") then
+								local slotNum = tonumber(string.sub(SlotName,5))
+								if slotNum then
+									totalStorageSlots[string.sub(slot.Name,5)] = slot
+								end
+							end
+						end
+					end
+				end
+			end
+			SetTotalStorageSlots()
+
+			local function AdjustDisplayedUI()
+				local ClosestSlot = ClosestTotalTable[ClosestSlotNum]
+				slot.ItemIcon.Image = ""
+				slot.ItemAmount.Text = ""
+				if slot.Viewport:FindFirstChildWhichIsA("Model") then
+					slot.Viewport:FindFirstChildWhichIsA("Model"):Destroy()
+				end
+				slot.Viewport.Visible = true
+
+				MovingSlot:Destroy()
+
+				if ClosestSlot then
+					ClosestSlot.Button.BackgroundTransparency = 1
+				end
+			end
+
+			endMoveItemEvent = MovingSlot.Button.MouseButton1Up:Connect(function()
+				local DropItem = IsOutOfBoundsToDrop()
+				InventoryScreen.DropItemEffect.BackgroundTransparency = 1
+				if DropItem then
+					EndMoveItemAction = "DropMovedItem"
+				else
+					if ClosestTotalTable == totalInventorySlots and InventoryType == "PlayerInventory" then
+						EndMoveItemAction = "MoveItemToSlotPlayerToPlayer"
+					elseif ClosestTotalTable == totalInventorySlots and InventoryType == "StorageInventory" then
+						EndMoveItemAction = "MoveItemToSlotStorageToPlayer"
+					elseif ClosestTotalTable == totalStorageSlots and InventoryType == "PlayerInventory" then
+						EndMoveItemAction = "MoveItemToSlotPlayerToStorage"
+					elseif ClosestTotalTable == totalStorageSlots and InventoryType == "StorageInventory" then
+						EndMoveItemAction = "MoveItemToSlotStorageToStorage"
+					end
+				end
+			end)
+
+			moveItemEvent = RunService.PreRender:Connect(function()
+				if EndMoveItemAction == "FailEnd" then
+					if not Ending then
+						Ending = true
+						MovingSlot:Destroy()
+						slot.Viewport.Visible = true
+						CanTooltip = true
+						EndMoveItemAction = ""
+						endMoveItemEvent:Disconnect()
+						endMoveItemEvent = nil
+						moveItemEvent:Disconnect()
+						moveItemEvent = nil
+					end
+					return
+				elseif EndMoveItemAction == "DropMovedItem" then
+					if not Ending then
+						Ending = true
+						game.ReplicatedStorage.Remotes.InventoryEvent:FireServer("DropItem", itemId, stackAmount, slotNum)
+						MovingSlot:Destroy()
+						CanTooltip = true
+						EndMoveItemAction = ""
+						endMoveItemEvent:Disconnect()
+						endMoveItemEvent = nil
+						moveItemEvent:Disconnect()
+						moveItemEvent = nil
+					end
+					return
+				elseif EndMoveItemAction == "MoveItemToSlotPlayerToPlayer" then
+					if not Ending then
+						Ending = true
+						game.ReplicatedStorage.Remotes.InventoryEvent:FireServer("MoveItem", slotNum, tonumber(ClosestSlotNum))
+						AdjustDisplayedUI()
+						--UpdateInventoryUIBindable:Fire()
+						local InventoryService = require(player.PlayerScripts.CustomServices.InventoryService)
+						local characterData = player.PlayerScripts.Bindables.GetCharacterData:Invoke()
+						local newCharacter = InventoryService:MoveItem(player, characterData, slotNum, tonumber(ClosestSlotNum))
+						EndMoveItemAction = ""
+						endMoveItemEvent:Disconnect()
+						endMoveItemEvent = nil
+						moveItemEvent:Disconnect()
+						moveItemEvent = nil
+					end
+					return
+				elseif EndMoveItemAction == "MoveItemToSlotStorageToPlayer" then
+					--[[if not Ending then
+					--	Ending = true
+					--	AdjustDisplayedUI()
+					--	--UpdateInventoryUIBindable:Fire()
+					--	print("Will move from Storage slot "..SlotNum.." to Player slot "..ClosestSlotNum)
+						
+						
+					--	-- Start Scotts series of potential screw ups pt 1
+					--	--local character = player.PlayerScripts.Bindables.GetCharacterData:Invoke()
+					--	--CurrentStorageModel, CurrentStorageData = Remotes:WaitForChild("ClientStorageRequest"):InvokeServer("GetActiveStorage")
+					--	local success, UpdatedStorageData, UpdatedCharacter = Remotes:WaitForChild("ClientStorageRequest"):InvokeServer("WithdrawItem", CurrentStorageModel, slotNum, ClosestSlotNum, nil)
+					--	print(success, UpdatedStorageData, UpdatedCharacter)
+					--	--if success then
+					--	--	CurrentStorageModel, CurrentStorageData = UpdatedStorageData, UpdatedCharacter
+					--	--else
+					--	--	print(UpdatedStorageData)
+					--	--end
+					--	----DisplayCurrentStorage(player, character) -- I am convinced I was wrong about this function lolol
+					--	--CurrentStorageModel, CurrentStorageData = nil, nil
+					--	-- End Scotts series of potential screw ups pt 1
+
+
+
+					--	EndMoveItemAction = ""
+					--	endMoveItemEvent:Disconnect()
+					--	endMoveItemEvent = nil
+					--	moveItemEvent:Disconnect()
+					--	moveItemEvent = nil
+	
+					--end]]
+					if not Ending then
+						Ending = true
+						AdjustDisplayedUI()
+						--print("Will move from Storage slot " .. slotNum .. " to Player slot " .. ClosestSlotNum)
+
+						-- Immediately disconnect input/render events
+						if endMoveItemEvent then
+							endMoveItemEvent:Disconnect()
+							endMoveItemEvent = nil
+						end
+						if moveItemEvent then
+							moveItemEvent:Disconnect()
+							moveItemEvent = nil
+						end
+
+						-- Run the server call asynchronously to prevent UI freezing
+						task.spawn(function()
+							local success, UpdatedStorageData, UpdatedCharacter =
+								Remotes:WaitForChild("ClientStorageRequest"):InvokeServer(
+									"WithdrawItem",
+									CurrentStorageModel,
+									tonumber(slotNum),
+									tonumber(ClosestSlotNum),
+									nil
+								)
+
+							task.wait() -- let the UI settle for one frame
+							
+							if success then
+								print("Withdraw successful.")
+								CurrentStorageData = UpdatedStorageData
+
+								-- Refresh both inventories cleanly
+								local UIService = require(player.PlayerScripts.CustomServices.UIService)
+								--UIService:UpdateInventory(player, UpdatedCharacter)
+								--DisplayCurrentStorage(player, UpdatedCharacter)
+							else
+								warn("Withdraw failed:", UpdatedStorageData)
+							end
+
+							-- Reset action state
+							EndMoveItemAction = ""
+							CanTooltip = true
+							Ending = false
+						end)
+					end
+
+					return
+				elseif EndMoveItemAction == "MoveItemToSlotPlayerToStorage" then
+					--[[if not Ending then
+					--	Ending = true
+					--	AdjustDisplayedUI()
+					--	--UpdateInventoryUIBindable:Fire()
+					--	print("Will move from Player slot "..SlotNum.." to Storage slot "..ClosestSlotNum)
+					--	-- Start Scotts series of potential screw ups pt 2
+					--	--local character = player.PlayerScripts.Bindables.GetCharacterData:Invoke()
+					--	--CurrentStorageModel, CurrentStorageData = Remotes:WaitForChild("ClientStorageRequest"):InvokeServer("GetActiveStorage")
+					--	local success, UpdatedStorageData, UpdatedCharacter = Remotes:WaitForChild("ClientStorageRequest"):InvokeServer("DepositItem", CurrentStorageModel, slotNum, ClosestSlotNum, nil)
+					--	print(success, UpdatedStorageData, UpdatedCharacter)
+					--	--if success then
+					--	--	CurrentStorageModel, CurrentStorageData = UpdatedStorageData, UpdatedCharacter
+					--	--else
+					--	--	print(UpdatedStorageData)
+					--	--end
+					--	----DisplayCurrentStorage(player, character) -- I am convinced I was wrong about this function lolol
+					--	--CurrentStorageModel, CurrentStorageData = nil, nil
+					--	---- End Scotts series of potential screw ups pt 2
+						
+						
+						
+						
+					--	EndMoveItemAction = ""
+					--	endMoveItemEvent:Disconnect()
+					--	endMoveItemEvent = nil
+					--	moveItemEvent:Disconnect()
+					--	moveItemEvent = nil
+					--end]]
+					if not Ending then
+						Ending = true
+						AdjustDisplayedUI()
+						--print("Will move from Player slot " .. slotNum .. " to Storage slot " .. ClosestSlotNum)
+
+						-- Immediately disconnect events to stop PreRender from fighting UI updates
+						if endMoveItemEvent then
+							endMoveItemEvent:Disconnect()
+							endMoveItemEvent = nil
+						end
+						if moveItemEvent then
+							moveItemEvent:Disconnect()
+							moveItemEvent = nil
+						end
+
+						-- Run the server request asynchronously so the main UI thread never blocks
+						task.spawn(function()
+							local success, UpdatedStorageData, UpdatedCharacter =
+								Remotes:WaitForChild("ClientStorageRequest"):InvokeServer(
+									"DepositItem",
+									CurrentStorageModel,
+									slotNum,
+									ClosestSlotNum,
+									nil
+								)
+
+							-- Wait one rendered frame to let the GUI finalize any destruction
+							task.wait()
+
+							-- Now safely update the UI
+							if success then
+								print("Deposit successful.")
+								CurrentStorageData = UpdatedStorageData
+
+								local UIService = require(player.PlayerScripts.CustomServices.UIService)
+								--UIService:UpdateInventory(player, UpdatedCharacter)
+								--DisplayCurrentStorage(player, UpdatedCharacter)
+							else
+								warn("Deposit failed:", UpdatedStorageData)
+							end
+
+							-- Reset flags cleanly
+							EndMoveItemAction = ""
+							CanTooltip = true
+							Ending = false
+						end)
+					end
+
+					return
+				elseif EndMoveItemAction == "MoveItemToSlotStorageToStorage" then
+
+					if not Ending then
+						Ending = true
+						AdjustDisplayedUI()
+						--print("Will move from Storage slot " .. slotNum .. " to Storage slot " .. ClosestSlotNum)
+
+						-- Immediately disconnect any active connections
+						if endMoveItemEvent then
+							endMoveItemEvent:Disconnect()
+							endMoveItemEvent = nil
+						end
+						if moveItemEvent then
+							moveItemEvent:Disconnect()
+							moveItemEvent = nil
+						end
+
+						-- Run async so UI doesn’t freeze during the server call
+						task.spawn(function()
+							local success, UpdatedStorageData, UpdatedCharacter =
+								Remotes:WaitForChild("ClientStorageRequest"):InvokeServer(
+									"MoveItemWithinStorage",
+									CurrentStorageModel,
+									slotNum,
+									ClosestSlotNum,
+									nil
+								)
+
+							task.wait() -- allow frame to yield for smooth updates
+
+							if success then
+								print("Storage item moved successfully.")
+								CurrentStorageData = UpdatedStorageData
+
+								-- Refresh the storage and player UI
+								local UIService = require(player.PlayerScripts.CustomServices.UIService)
+								--UIService:UpdateInventory(player, UpdatedCharacter)
+								--DisplayCurrentStorage(player, UpdatedCharacter)
+							else
+								warn("Move within storage failed:", UpdatedStorageData)
+							end
+
+							-- Reset state cleanly
+							EndMoveItemAction = ""
+							CanTooltip = true
+							Ending = false
+						end)
+					end
+
+					return
+				end
+
+				if not Ending then
+					local Dropping = IsOutOfBoundsToDrop()
+
+					local MousePosition = UserInputService:GetMouseLocation()
+					MovingSlot.Position = UDim2.new(0,MousePosition.X - MovingSlot.AbsoluteSize.X/2, 0, MousePosition.Y - MovingSlot.AbsoluteSize.Y/2)
+
+					local ClosestDistance = 9999999
+
+					for k,v in pairs(totalInventorySlots) do
+						v.Button.BackgroundTransparency = 1
+						local Distance = (MovingSlot.AbsolutePosition - v.AbsolutePosition).Magnitude
+						if Distance < ClosestDistance then
+							ClosestDistance = Distance
+							ClosestSlotNum = k
+							ClosestTotalTable = totalInventorySlots
+						end
+					end
+
+					if CurrentStorageData and totalStorageSlots ~= {} then
+						for k,v in pairs(totalStorageSlots) do
+							v.Button.BackgroundTransparency = 1
+							local Distance = (MovingSlot.AbsolutePosition - v.AbsolutePosition).Magnitude
+							if Distance < ClosestDistance then
+								ClosestDistance = Distance
+								ClosestSlotNum = k
+								ClosestTotalTable = totalStorageSlots
+							end
+						end
+					end
+
+					if ClosestSlotNum and ClosestTotalTable then
+						local ClosestSlot = ClosestTotalTable[ClosestSlotNum]
+						if ClosestSlot then
+							if not Dropping then
+								ClosestSlot.Button.BackgroundTransparency = 0.8
+							else
+								ClosestSlot.Button.BackgroundTransparency = 1
+							end
+						end
+					end
+
+				end
+			end)
+		end
+	end)
+end
+
+local function CreateStorageSlots(player, parent, invSize)
+	local Slot = game.ReplicatedStorage:WaitForChild("UIElements"):WaitForChild("Slot")
+	for k,v in pairs(parent:GetChildren()) do
+		if v:IsA("Frame") then
+			v:Destroy()
+		end
+	end
+	for i=1,invSize do
+		local NewSlot = Slot:Clone()
+		NewSlot.Parent = parent
+		NewSlot.Visible = true
+		NewSlot.Name = "Slot"..i
+		NewSlot.LayoutOrder = i
+		SetSlotStartToMove(player, NewSlot)
+	end	
+end
+
+function UIService:EndDialogue(player, UITable, currentDialogueEvent, cameraCFrameAnchorPoint)
+	if InDialogue then
+		InDialogue = false
+		local InGameGui = player.PlayerGui:WaitForChild("InGameGui")
+		local DialogueScreen = InGameGui.DialogueScreen
+		DialogueScreen.Visible = false
+		InGameGui.Body.Visible = true
+		for _, f in pairs(DialogueScreen.ResponseOptions:GetChildren()) do
+			if f:IsA("CanvasGroup") then
+				f:Destroy()
+			end
+		end
+		DialogueScreen.MessageBubble.ResponseText.Text = ""
+		DialogueScreen.SpeakerName.Text = ""
+	end
+end
+
+function UIService:ContinueDialogue(player, UITable, currentDialogueEvent, cameraCFrameAnchorPoint)
+	if InDialogue then
+		local InGameGui = player.PlayerGui:WaitForChild("InGameGui")
+		local DialogueScreen = InGameGui.DialogueScreen
+		print(UITable)
+		DialogueScreen.SpeakerName.Text = UITable.Speaker
+		DialogueScreen.MessageBubble.ResponseText.Text = UITable.Message
+
+		for _,f in pairs(DialogueScreen.ResponseOptions:GetChildren()) do
+			if f:IsA("CanvasGroup") then
+				f:Destroy()
+			end
+		end
+
+		local function SetDialogueOption(optionNum, optionText)
+			local OptionFrame = DialogueScreen.DefaultResponse:Clone()
+			OptionFrame.ResponseText.Text = optionText
+			OptionFrame.LayoutOrder = optionNum
+			OptionFrame.Visible = true
+			OptionFrame.Parent = DialogueScreen.ResponseOptions
+			OptionFrame.Button.MouseEnter:Connect(function()
+				OptionFrame.GroupTransparency = 0
+			end)
+			OptionFrame.Button.MouseLeave:Connect(function()
+				OptionFrame.GroupTransparency = 0.55
+			end)
+			OptionFrame.Button.MouseButton1Down:Connect(function()
+				CurrentDialogueEvent:FireServer("ProgressDialogue", OptionFrame.optionNum)
+			end)
+		end
+		
+		if UITable.Options then
+			for optionNum, optionText in pairs(UITable.Options) do
+				SetDialogueOption(optionNum, optionText)
+			end
+		end
+		
+	end
+end
+
+function UIService:StartDialogue(player, UITable, currentDialogueEvent, cameraCFrameAnchorPoint)
+	if not InDialogue then
+		InDialogue = true
+		local InGameGui = player.PlayerGui:WaitForChild("InGameGui")
+		local DialogueScreen = InGameGui.DialogueScreen
+		CurrentDialogueEvent = currentDialogueEvent
+		DialogueScreen.Visible = true
+		InGameGui.Body.Visible = false
+		self:ContinueDialogue(player, UITable, currentDialogueEvent, cameraCFrameAnchorPoint)
+	end
+end
+
+function UIService:UpdateDisplay(player, characterData)
+	local InGameGui = player.PlayerGui:WaitForChild("InGameGui")
+	InGameGui.Body.PlayerDetails.HealthBar.DisplayText.Text = characterData.Health.."/"..characterData.MaxHealth
+	InGameGui.Body.PlayerDetails.HealthBar.Bar.Size = UDim2.new(characterData.Health/characterData.MaxHealth,0,1,0)
+	InGameGui.Body.PlayerDetails.HealthBar.Size = UDim2.new(characterData.MaxHealth/200,0,0.15,0)
+end
+
+function UIService:ShowLoadingScreen(player)
+	local LoadingScreen = player.PlayerGui:WaitForChild("LoadingScreenGui")
+	if not LoadingScreen.Enabled then
+		LoadingScreen.Frame.GroupTransparency = 1
+		LoadingScreen.Enabled = true
+		TweenService:Create(LoadingScreen.Frame,TweenInfo.new(1,Enum.EasingStyle.Quad,Enum.EasingDirection.InOut),{GroupTransparency = 0}):Play()
+	end
+end
+
+function UIService:HideLoadingScreen(player)
+	local LoadingScreen = player.PlayerGui:WaitForChild("LoadingScreenGui")
+	LoadingScreen.Frame.GroupTransparency = 0
+	LoadingScreen.Enabled = true
+	TweenService:Create(LoadingScreen.Frame,TweenInfo.new(1,Enum.EasingStyle.Quad,Enum.EasingDirection.InOut),{GroupTransparency = 1}):Play()
+	task.spawn(function()
+		task.wait(1)
+		LoadingScreen.Enabled = false
+	end)
+end
+
+function UIService:UpdateCraftingStation(craftingStationType)
+	if not craftingStationType then
+		CurrentCraftingStation = "None"
+	else
+		CurrentCraftingStation = craftingStationType
+	end
+end
+
+function UIService:OpenInventoryScreen(player, character, screenType, ...)
+	local InGameGui = player.PlayerGui.InGameGui
+	local InventoryScreen = InGameGui.Body.InventoryScreen
+	local CraftingOverlay = InventoryScreen.BasicCraftingOverlay
+	local StorageOverlay = InventoryScreen.StorageOverlay
+	
+	if screenType == "Default" then
+		local CraftableItems = game.ReplicatedStorage.Remotes.CraftingFunction:InvokeServer("IdentifyCraftableItems")
+		DisplayCurrentCraftingRecipes(player, character, CraftableItems)
+		CraftingOverlay.Visible = true
+		StorageOverlay.Visible = false
+		
+	elseif screenType == "Storage" then
+		CurrentStorageData, CurrentStorageModel = ...
+		
+		CreateStorageSlots(player, StorageOverlay.InventoryGrid, CurrentStorageData.InvSize)
+		DisplayCurrentStorage(player, character)
+		
+		if CurrentStorageModel then
+			CurrentStorageUpdateEvent = CurrentStorageModel
+		end
+		
+		local function AdjustOverlaySize()
+			local DropItemBounds = StorageOverlay.DropItemBounds
+			local InventoryBody = StorageOverlay.InventoryBody
+			local Rows = math.floor((CurrentStorageData.InvSize-1)/9)
+			
+			local OverlayHeight = StorageOverlay.InventoryGrid.Size.Y.Scale
+			local SlotHeight = StorageOverlay.InventoryGrid.UIGridLayout.CellSize.Y.Scale*OverlayHeight
+			DropItemBounds.Size = UDim2.new(0.5,0,0.475 + (Rows*SlotHeight),0)
+			InventoryBody.Size = UDim2.new(0.5,0,0.125 + (Rows*SlotHeight),0)
+		end
+		AdjustOverlaySize()
+		
+		CraftingOverlay.Visible = false
+		StorageOverlay.Visible = true
+		
+	end
+	
+	UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+	UserInputService.MouseIconEnabled = true
+	InventoryScreen.Visible = true
+	InGameGui.Body.BuildScreen.Visible = false
+	InGameGui.Body.PlayerDetails.Visible = false
+	InGameGui.Body.MainScreen.Visible = false
+	
+end
+
+function UIService:CloseInventoryScreen(player)
+	local InGameGui = player.PlayerGui.InGameGui
+	local InventoryScreen = InGameGui.Body.InventoryScreen
+	local CraftingOverlay = InventoryScreen.BasicCraftingOverlay
+	local StorageOverlay = InventoryScreen.StorageOverlay
+	
+	if CurrentStorageData and CurrentStorageModel then
+		local StorageModelInteract = CurrentStorageModel:FindFirstChild("Interact")
+		if StorageModelInteract then
+			StorageModelInteract:FireServer()
+		end
+		CurrentStorageData = nil
+		CurrentStorageModel = nil
+	end
+	
+	CraftingOverlay.Visible = false
+	StorageOverlay.Visible = false
+	
+	UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+	UserInputService.MouseIconEnabled = false
+	CanTooltip = false
+	InventoryScreen.Visible = false
+	InGameGui.Body.BuildScreen.Visible = false
+	InGameGui.Body.PlayerDetails.Visible = true
+	InGameGui.Body.MainScreen.Visible = true
+end
+
+function UIService:UpdateInventory(player, characterData)
+	local InGameGui = player.PlayerGui.InGameGui	
+
+	for i=1,characterData.InvSize do
+		local slot = InGameGui.Body.InventoryScreen.InventoryGrid["Slot"..i]
+		UpdateInventorySlot(player, characterData, slot, i)
+		if i > 27 then
+			slot = InGameGui.Body.MainScreen.ToolbarGrid["Slot"..i]
+			UpdateInventorySlot(player, characterData, slot, i)
+		end
+	end
+	
+	local CraftingFunction = game.ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("CraftingFunction")
+	local CraftableItems = CraftingFunction:InvokeServer("IdentifyCraftableItems")
+	
+	DisplayCurrentCraftingRecipes(player, characterData, CraftableItems)
+end
+
+function UIService:UpdateStorage(player, storageReference, storage)
+	if storageReference == CurrentStorageModel then
+		CurrentStorageData = storage
+		DisplayCurrentStorage(player)
+	end
+end
+
+function UIService:LoadInGame(player, profile, character)
+	
+	local CharacterAssets = game.ReplicatedStorage:WaitForChild("CharacterAssets")
+	local MainMenuGui = player.PlayerGui:WaitForChild("MainMenuGui")
+	local InGameGui = player.PlayerGui:WaitForChild("InGameGui")
+	local InventoryScreen = InGameGui:WaitForChild("Body"):WaitForChild("InventoryScreen")
+	local MainScreen = InGameGui:WaitForChild("Body"):WaitForChild("MainScreen")
+	
+	MainMenuGui.Enabled = false
+	InGameGui.Enabled = true
+	InventoryScreen.Visible = false
+	MainScreen.Visible = true
+	
+	TooltippableElements = {}
+	
+	local function SetupInventoryScreen()
+		for k,v in pairs(InventoryScreen.InventoryGrid:GetChildren()) do
+			if v:IsA("Frame") then
+				SetSlotStartToMove(player, v)
+			end
+		end
+		
+		InventoryScreen.BasicCraftingOverlay.SelectedRecipe.CraftButton.Button.MouseButton1Down:Connect(function()
+			if CraftingRecipeSelected then
+				if tick()-TimeSinceLastCrafted > CraftingTime then
+					TimeSinceLastCrafted = tick()
+					local CraftingSound = game.ReplicatedStorage.SoundEffects.Crafting:Clone()
+					CraftingSound.Parent = workspace.CurrentCamera
+					CraftingSound.TimePosition = math.random(10,200)/100
+					CraftingSound:Play()
+					local CraftingFunction = game.ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("CraftingFunction")
+					InventoryScreen.BasicCraftingOverlay.SelectedRecipe.LoadingBar.Bar.Size = UDim2.new(0,0,1,0)
+					InventoryScreen.BasicCraftingOverlay.SelectedRecipe.LoadingBar.Visible = true
+					TweenService:Create(InventoryScreen.BasicCraftingOverlay.SelectedRecipe.LoadingBar.Bar,TweenInfo.new(CraftingTime,Enum.EasingStyle.Linear),{Size = UDim2.new(1,0,1,0)}):Play()
+					task.wait(CraftingTime)
+					CraftingSound:Stop()
+					CraftingSound:Destroy()
+					InventoryScreen.BasicCraftingOverlay.SelectedRecipe.LoadingBar.Visible = false
+					InventoryScreen.BasicCraftingOverlay.SelectedRecipe.LoadingBar.Bar.Size = UDim2.new(0,0,1,0)
+					local ItemCrafted = CraftingFunction:InvokeServer("craftItem", CraftingRecipeSelected.Result.ItemId, CraftingRecipeSelected.StationRequired)
+				end
+			end
+		end)
+	end
+	SetupInventoryScreen()
+	
+	if not AmbientParticles then
+		AmbientParticles = game.ReplicatedStorage.UIElements.ClientParticleBox:Clone()
+		AmbientParticles.Parent = workspace
+	end
+	
+end
+
+function UIService:ApplyControls(player, characterData, controls)
+	local InGameGui = player.PlayerGui.InGameGui
+	if controls.Keyboard.Inventory.Value then
+		controls.Keyboard.Inventory.Value = false
+		if InGameGui.Body.InventoryScreen.Visible == false then
+			self:OpenInventoryScreen(player, characterData, "Default")
+		else
+			self:CloseInventoryScreen(player)
+		end
+	end
+	
+	local TooltipWindow = InGameGui:FindFirstChild("TooltipWindow")
+
+	if not TooltipWindow then return end
+	if not CanTooltip then TooltipWindow.Visible = false return end
+	
+	local SetTooltip = false
+	local MousePosition = UserInputService:GetMouseLocation()
+	TooltipWindow.Position = UDim2.new(0,MousePosition.X+5,0,MousePosition.Y)
+
+	for k,slot in pairs(TooltippableElements) do
+		local absSize = slot.Button.AbsoluteSize
+		local absPos = slot.Button.AbsolutePosition + Vector2.new(0,60)
+		
+		if MousePosition.X > absPos.X and MousePosition.X < absPos.X + absSize.X then
+			if MousePosition.Y > absPos.Y and MousePosition.Y < absPos.Y + (absSize.Y) then
+				
+				local invItem = characterData.Inv[tonumber(string.sub(slot.Name,5))]
+				if invItem then
+					--TooltipWindow.Size = UDim2.new(0,absSize.X,0,absSize.Y)
+					--TooltipWindow.Position = UDim2.new(0,absPos.X,0,absPos.Y)
+					--TooltipWindow.AnchorPoint = Vector2.new(0,0)
+					if slot.Parent.Visible then
+						if invItem.DisplayName or invItem.StackAmount then
+							TooltipWindow.ItemName.Text = invItem.DisplayName or ""
+							TooltipWindow.ItemAmount.Text = invItem.StackAmount or ""
+							TooltipWindow.Visible = true
+							SetTooltip = true
+						end
+					end
+				end
+			end
+		end
+	end
+	if not SetTooltip then
+		TooltipWindow.Visible = false
+	end
+	
+	if AmbientParticles then
+		AmbientParticles.CFrame = workspace.CurrentCamera.CFrame * CFrame.new(0,0,-AmbientParticles.Size.Z/4)
+		local ParticleEmitter = AmbientParticles.ParticleEmitter
+		local Wind = workspace.GlobalWind
+		ParticleEmitter.Transparency = NumberSequence.new(
+			{
+				NumberSequenceKeypoint.new(0,1),
+				NumberSequenceKeypoint.new(0.2,0.85 + (0.1 * (1 - (Wind.Magnitude/100)))),
+				NumberSequenceKeypoint.new(1,1)
+			}
+		)
+		ParticleEmitter.Acceleration = Wind*0.125
+	end
+	
+end
+
+function UIService:LoadMainMenu(player, profile)
+	local CharacterAssets = game.ReplicatedStorage:WaitForChild("CharacterAssets")
+	
+	player.PlayerGui:WaitForChild("InGameGui").Enabled = false
+	
+	local PlayerCharacters = {}
+	local CharacterSelectScreenEvents = {}
+	local CustomizationSelections = {}
+	local CustomizeCharScreenEvents = {}
+	
+	local SelectedCharacterSlot = 1
+	
+	-- Main Menu items 
+	local MainMenuRoom = workspace:WaitForChild("MainMenuRoom")
+	local WorldEvent = game.ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("WorldEvent")
+	
+	local MainMenuGui = player.PlayerGui:WaitForChild("MainMenuGui")
+	
+	local CharacterSelectScreen = MainMenuGui:WaitForChild("Body"):WaitForChild("CharacterSelectScreen")
+	local BottomBar = CharacterSelectScreen:WaitForChild("BottomBar")
+	local SelectButton = CharacterSelectScreen:WaitForChild("SelectButton")
+	local CreateNewButton = CharacterSelectScreen:WaitForChild("CreateNewButton")
+	
+	local CustomizeCharScreen = MainMenuGui:WaitForChild("Body"):WaitForChild("CustomizeCharScreen")
+	
+	local LoadingGui = player.PlayerGui:WaitForChild("LoadingScreenGui")
+	
+	if profile.newProfile then
+		profile.newProfile = false
+		CustomizeCharScreen.Visible = true
+		CharacterSelectScreen.Visible = false
+	end
+	MainMenuGui.Enabled = true
+	LoadingGui.Enabled = false
+	
+	--Set the camera to view the MainMenuRoom
+	local function SetCamera()
+		local Camera = workspace.CurrentCamera
+		Camera.CameraType = Enum.CameraType.Scriptable
+		Camera.CFrame = MainMenuRoom:WaitForChild("CharacterSelectCamera").CFrame
+		Camera.FieldOfView = 28
+	end
+	SetCamera()
+	
+	-- Creates a new model for the character based off of the character appearance, and if an old model exists it removes it. 
+	local function UpdateCharacterModel(characterSave, active)
+		local CharacterAppearance = profile.CharSavePreviews[characterSave]
+		if CharacterAppearance then
+			PlayerCharacters[characterSave] = {}
+			local PlayerCharacter = PlayerCharacters[characterSave]
+
+			local HumanoidDescription = CharacterAssets.HumanoidDescription:Clone()
+
+			-- Fetch character assets
+			local CharacterBody = CharacterAssets:WaitForChild("BodyTypes"):FindFirstChild(CharacterAppearance.Appearance.BodyType)
+			if not CharacterBody then
+				CharacterBody = CharacterAssets:WaitForChild("BodyTypes"):WaitForChild("Type1"):Clone()
+			else
+				CharacterBody = CharacterBody:Clone()
+			end
+			PlayerCharacter.BodyTypes = CharacterAppearance.Appearance.BodyType
+			CustomizeCharScreen:WaitForChild("SideBar"):WaitForChild("BodyTypes"):WaitForChild("Center"):WaitForChild("ItemName").Text = CharacterAppearance.Appearance.BodyType
+
+			local Face = CharacterAssets:WaitForChild("Faces"):FindFirstChild(CharacterAppearance.Appearance.Face)
+			if not Face then
+				Face = CharacterAssets:WaitForChild("Faces"):WaitForChild("Face1"):Clone()
+			else
+				Face = Face:Clone()
+			end
+			PlayerCharacter.Faces = CharacterAppearance.Appearance.Face
+			CustomizeCharScreen:WaitForChild("SideBar"):WaitForChild("Faces"):WaitForChild("Center"):WaitForChild("ItemName").Text = CharacterAppearance.Appearance.Face
+
+			local SkinTone = CharacterAssets:WaitForChild("SkinTones"):FindFirstChild(CharacterAppearance.Appearance.SkinTone)
+			if not SkinTone then
+				SkinTone = CharacterAssets:WaitForChild("SkinTones"):WaitForChild("Tone1")
+			end
+			PlayerCharacter.SkinTones = CharacterAppearance.Appearance.SkinTone
+			CustomizeCharScreen:WaitForChild("SideBar"):WaitForChild("SkinTones"):WaitForChild("Center"):WaitForChild("ItemName").Text = CharacterAppearance.Appearance.SkinTone
+
+			local Shirt = CharacterAssets:WaitForChild("Shirts"):FindFirstChild(CharacterAppearance.Appearance.Shirt)
+			if not Shirt then
+				Shirt = CharacterAssets:WaitForChild("Shirts"):WaitForChild("Shirt1"):Clone()
+			else
+				Shirt = Shirt:Clone()
+			end
+			PlayerCharacter.Shirts = CharacterAppearance.Appearance.Shirt
+			CustomizeCharScreen:WaitForChild("SideBar"):WaitForChild("Shirts"):WaitForChild("Center"):WaitForChild("ItemName").Text = CharacterAppearance.Appearance.Shirt
+
+			local Pants = CharacterAssets:WaitForChild("Pants"):FindFirstChild(CharacterAppearance.Appearance.Pants)
+			if not Pants then
+				Pants = CharacterAssets:WaitForChild("Pants"):WaitForChild("Pants1"):Clone()
+			else
+				Pants = Pants:Clone()
+			end
+			PlayerCharacter.Pants = CharacterAppearance.Appearance.Pants
+			CustomizeCharScreen:WaitForChild("SideBar"):WaitForChild("Pants"):WaitForChild("Center"):WaitForChild("ItemName").Text = CharacterAppearance.Appearance.Pants
+			
+			local function DisableHumanoidStates()
+				CharacterBody.Humanoid:SetStateEnabled(Enum.HumanoidStateType.Dead, false)
+				CharacterBody.Humanoid:SetStateEnabled(Enum.HumanoidStateType.Flying, false)
+				CharacterBody.Humanoid:SetStateEnabled(Enum.HumanoidStateType.Landed, false)
+				CharacterBody.Humanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, false)
+				CharacterBody.Humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, false)
+				CharacterBody.Humanoid:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
+				CharacterBody.Humanoid:SetStateEnabled(Enum.HumanoidStateType.Running, false)
+				CharacterBody.Humanoid:SetStateEnabled(Enum.HumanoidStateType.Climbing, false)
+				CharacterBody.Humanoid:SetStateEnabled(Enum.HumanoidStateType.Freefall, false)
+				CharacterBody.Humanoid:SetStateEnabled(Enum.HumanoidStateType.Swimming, false)
+				CharacterBody.Humanoid:SetStateEnabled(Enum.HumanoidStateType.GettingUp, false)
+				CharacterBody.Humanoid:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+				CharacterBody.Humanoid:SetStateEnabled(Enum.HumanoidStateType.PlatformStanding, false)
+				CharacterBody.Humanoid:SetStateEnabled(Enum.HumanoidStateType.RunningNoPhysics, false)
+			end
+			DisableHumanoidStates()
+
+			CharacterBody.PrimaryPart.Anchored = true
+			CharacterBody.Name = characterSave
+			
+			-- Apply character assets
+			HumanoidDescription.HeadColor = SkinTone.Value
+			HumanoidDescription.LeftArmColor = SkinTone.Value
+			HumanoidDescription.LeftLegColor = SkinTone.Value
+			HumanoidDescription.RightArmColor = SkinTone.Value
+			HumanoidDescription.RightLegColor = SkinTone.Value
+			HumanoidDescription.TorsoColor = SkinTone.Value
+			HumanoidDescription.Parent = CharacterBody.Humanoid
+			
+			Face.Parent = CharacterBody.Head
+			Shirt.Parent = CharacterBody
+			Pants.Parent = CharacterBody
+			
+			local ExistingModel = MainMenuRoom:FindFirstChild(characterSave)
+			
+			CharacterBody:PivotTo(MainMenuRoom:WaitForChild("CharacterPlatform").CFrame*CFrame.new(0,-10,0))
+			CharacterBody.Parent = MainMenuRoom
+			CharacterBody.Humanoid:ApplyDescription(HumanoidDescription)
+			
+			local IdleAnim = Instance.new("Animation")
+			IdleAnim.AnimationId = "rbxassetid://507766388"
+			local AnimTrack = CharacterBody.Humanoid.Animator:LoadAnimation(IdleAnim)
+			local PreviousTimePosition = 0
+			
+			if ExistingModel then
+				ExistingModel.Name = ExistingModel.Name.."OLD"
+				local ExistingTracks = ExistingModel.Humanoid.Animator:GetPlayingAnimationTracks()
+				for _,track in pairs(ExistingTracks) do
+					PreviousTimePosition = track.TimePosition+CharCustomizeUpdateDelay
+				end
+			end
+			
+			AnimTrack:Play(0,1)
+			AnimTrack.TimePosition = PreviousTimePosition
+
+			PlayerCharacter.CharacterModel = CharacterBody
+			PlayerCharacter.HumanoidDescription = HumanoidDescription
+			PlayerCharacter.Levels = CharacterAppearance.Levels
+			PlayerCharacter.DisplayName = CharacterAppearance.DisplayName
+			PlayerCharacter.CharacterSave = characterSave
+			
+		end
+	end
+	
+	-- Creates all the character models based off of existing saves
+	local function CreateMainMenuCharacters()
+		
+		for _,characterSave in pairs(profile.CharacterSaves) do
+			UpdateCharacterModel(characterSave)
+		end
+		
+	end
+	CreateMainMenuCharacters()
+	
+	-- Determines the currently selected character based off of last played
+	local function DetermineRecentCharacter()
+		
+		local SaveSlot = 1
+		local MostRecent = math.huge
+		
+		for i=1,#profile.CharacterSaves do
+			if profile.CharacterSaves[i] == nil then
+				local AppearanceData = profile.CharSavePreviews[profile.CharacterSaves[i]]
+				local TimeSinceLastPlayed = tick() - AppearanceData.LastPlayed
+				if TimeSinceLastPlayed < MostRecent then
+					MostRecent = TimeSinceLastPlayed
+					SaveSlot = i
+				end
+			end
+		end
+		
+		SelectedCharacterSlot = SaveSlot
+		
+	end
+	DetermineRecentCharacter()
+	
+	-- View the character model that is based off of the slot in SelectedCharacterSlot
+	local function ViewSelectedCharacter()
+		local SelectedCharacter = PlayerCharacters[profile.CharacterSaves[SelectedCharacterSlot]]
+		if SelectedCharacter and SelectedCharacter.CharacterModel then
+			local ExistingModel = MainMenuRoom:FindFirstChild(profile.CharacterSaves[SelectedCharacterSlot].."OLD")
+			if ExistingModel then
+				ExistingModel:Destroy()
+			end
+			local root = MainMenuRoom.CharacterPlatform.Position+Vector3.new(0,3,0)
+			local mmrCam = MainMenuRoom.CharacterSelectCamera
+			SelectedCharacter.CharacterModel:PivotTo(CFrame.new(root,Vector3.new(mmrCam.Position.X,root.Y,mmrCam.Position.Z)))
+			BottomBar.Center.TextLabel.Text = SelectedCharacter.DisplayName
+		else
+			warn("No Character Data Found")
+		end
+	end
+	ViewSelectedCharacter()
+	
+	--Declare events for when buttons are pressed in the main menu
+	local function SetCharacterSelectScreenFunctions()
+		if CharacterSelectScreenEvents ~= {} then
+			for i=1,#CharacterSelectScreenEvents do
+				CharacterSelectScreenEvents[i]:Disconnect()
+				CharacterSelectScreenEvents[i] = nil
+			end
+			CharacterSelectScreenEvents = {}
+		end
+		
+		local DelayJoinAttempt = 0
+		CharacterSelectScreenEvents["SelectButton"] = SelectButton.Button.MouseButton1Down:Connect(function()
+			if tick()-DelayJoinAttempt > 5 then
+				DelayJoinAttempt = tick()
+				WorldEvent:FireServer("JoinIsland", PlayerCharacters[profile.CharacterSaves[SelectedCharacterSlot]].CharacterSave, player.UserId)
+			end
+		end)
+		
+		CharacterSelectScreenEvents["CreateNewButton"] = CreateNewButton.Button.MouseButton1Down:Connect(function()
+			
+		end)
+		
+	end
+	SetCharacterSelectScreenFunctions()
+	
+	-- Declare events for the customization screen
+	local function SetCustomizeCharEvents()
+		local DoneButton = CustomizeCharScreen:WaitForChild("DoneButton")
+		local SideBar = CustomizeCharScreen:WaitForChild("SideBar")
+		local CustomizeCharacterEvent = game.ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("CustomizeCharacterEvent")
+		
+		if CustomizeCharScreenEvents ~= {} then
+			for i=1,#CustomizeCharScreenEvents do
+				CustomizeCharScreenEvents[i]:Disconnect()
+				CustomizeCharScreenEvents[i] = nil
+			end
+			CustomizeCharScreenEvents = {}
+		end
+		
+		local function SetOptionCycleFor(option)
+			local Frame = SideBar:WaitForChild(option)
+			local Table = CharacterAssets:WaitForChild(option):GetChildren()
+			
+			table.sort(Table, function(itemA, itemB)
+				return itemA.Name < itemB.Name 
+			end)
+			
+			local SelectedChar = PlayerCharacters[profile.CharacterSaves[SelectedCharacterSlot]]
+			CustomizationSelections[option] = 1
+			for i=1,#Table do
+				if SelectedChar[option] == Table[i] then
+					CustomizationSelections[option] = i
+				end
+			end
+			CustomizeCharScreenEvents[option] = {}
+			CustomizeCharScreenEvents[option].CycleLeft = Frame.CycleLeft.Button.MouseButton1Down:Connect(function()
+				if tick()-LastCharCustomizeUpdate > CharCustomizeUpdateDelay then
+					LastCharCustomizeUpdate = tick()
+					CustomizationSelections[option] -= 1
+					if CustomizationSelections[option] == 0 then
+						CustomizationSelections[option] = #Table
+					end
+					Frame.Center.ItemName.Text = Table[CustomizationSelections[option]].Name
+					CustomizeCharacterEvent:FireServer("Change"..option, SelectedChar.CharacterSave, Table[CustomizationSelections[option]].Name)
+				end
+			end)
+			
+			CustomizeCharScreenEvents[option].CycleRight = Frame.CycleRight.Button.MouseButton1Down:Connect(function()
+				if tick()-LastCharCustomizeUpdate > CharCustomizeUpdateDelay then
+					LastCharCustomizeUpdate = tick()
+					CustomizationSelections[option] += 1
+					if CustomizationSelections[option] > #Table then
+						CustomizationSelections[option] = 1
+					end
+					Frame.Center.ItemName.Text = Table[CustomizationSelections[option]].Name
+					CustomizeCharacterEvent:FireServer("Change"..option, SelectedChar.CharacterSave, Table[CustomizationSelections[option]].Name)
+				end
+			end)
+		end
+		SetOptionCycleFor("BodyTypes")
+		SetOptionCycleFor("Faces")
+		SetOptionCycleFor("SkinTones")
+		SetOptionCycleFor("Shirts")
+		SetOptionCycleFor("Pants")
+		
+		CustomizeCharScreenEvents["CharacterChanged"] = CustomizeCharacterEvent.OnClientEvent:Connect(function(action, newProfile)
+			if action == "CharacterChanged" then
+				profile = newProfile
+				local SelectedChar = PlayerCharacters[profile.CharacterSaves[SelectedCharacterSlot]]
+				UpdateCharacterModel(SelectedChar.CharacterSave)
+				task.wait(CharCustomizeUpdateDelay)
+				ViewSelectedCharacter()
+			end
+		end)
+		
+		CustomizeCharScreenEvents["DoneButton"] = DoneButton.Button.MouseButton1Down:Connect(function()
+			CustomizeCharScreen.Visible = false
+			CharacterSelectScreen.Visible = true
+		end)
+	end
+	SetCustomizeCharEvents()
+end
+
+function UIService:UpdateToolbar(player, characterData, toolbar)
+	local BorderDefaultColor = game.ReplicatedStorage.UIElements.Slot.Border.ImageColor3
+	local InGameGui = player.PlayerGui.InGameGui
+	local ToolbarGui = InGameGui.Body.MainScreen.ToolbarGrid
+	local Tgui = ToolbarGui:GetChildren()
+	for i=1,#Tgui do
+		local Slot = Tgui[i]
+		if Slot:IsA("Frame") then
+			if Slot:FindFirstChild("Border") then
+				Slot.Border.ImageColor3 = BorderDefaultColor
+				Slot.Border.Size = UDim2.new(1,0,1,0)
+				Slot.Viewport.Size = UDim2.new(0.9,0,0.9,0)
+				Slot.Background.Size = UDim2.new(1,0,1,0)
+				Slot.ZIndex = 1
+			end
+		end
+	end
+	if toolbar.EquippedItemSlot then
+		local slotNum = toolbar.EquippedItemSlot
+		local Slot = ToolbarGui:FindFirstChild("Slot"..slotNum)
+		if Slot then
+			Slot.Border.ImageColor3 = Color3.fromRGB(255, 243, 71)
+			Slot.Border.Size = UDim2.new(1.03,0,1.03,0)
+			Slot.Viewport.Size = UDim2.new(0.93,0,0.93,0)
+			Slot.Background.Size = UDim2.new(1.03,0,1.03,0)
+			Slot.ZIndex = 2
+		end
+	end
+end
+
+function UIService:UpdateWorldLoadingStatus(player, message)
+	local WorldLoadingStatusGui = player.PlayerGui:WaitForChild("WorldLoadingStatusGui")
+	local LoadingScreen = player.PlayerGui:WaitForChild("LoadingScreenGui")
+	WorldLoadingStatusGui.WorldLoadingStatus.Text = message
+	LoadingScreen.Frame.WorldLoadingStatus.Text = message
+end
+
+return UIService
